@@ -221,11 +221,18 @@ class SqliteUnifiedComicHistoryRepository
   @override
   Future<int> putInWorker(UnifiedComicHistory value) async {
     if (db.inTransaction) return put(value);
-    final id = await db.runInWorkerWithDb(
-      (workerDb) => _putHistoryInWorker(workerDb, value),
-    );
+    final id = await _runPutHistoryInWorker(db, value);
     value.id = id;
     return id;
+  }
+
+  static Future<int> _runPutHistoryInWorker(
+    BreezeDatabase db,
+    UnifiedComicHistory value,
+  ) {
+    return db.runInWorkerWithDb(
+      (workerDb) => _putHistoryInWorker(workerDb, value),
+    );
   }
 
   static Future<int> _putHistoryInWorker(

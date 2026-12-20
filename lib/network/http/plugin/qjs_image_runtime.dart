@@ -2,6 +2,7 @@ import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:cbor/simple.dart' as cbor;
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:zephyr/network/http/plugin/qjs_download_runtime.dart';
 import 'package:zephyr/network/http/plugin/qjs_fetch_image_result.dart';
 import 'package:zephyr/src/rust/api/qjs.dart';
@@ -31,6 +32,29 @@ _DecodedQjsFetchImageWire _decodeQjsFetchImageWire(
   );
 }
 
+Future<_DecodedQjsFetchImageWire> _decodeQjsFetchImageInWorker(
+  TransferableTypedData transferable,
+  String source,
+) {
+  return runInWorker(() => _decodeQjsFetchImageWire(transferable, source));
+}
+
+@visibleForTesting
+Future<QjsFetchImageHttpResult> decodeQjsFetchImageBytesInWorkerForTest(
+  Uint8List bytes, {
+  required String source,
+}) async {
+  final transferable = TransferableTypedData.fromList(<TypedData>[bytes]);
+  final wire = await _decodeQjsFetchImageInWorker(transferable, source);
+  return QjsFetchImageHttpResult(
+    source: source,
+    bytes: wire.bytes.materialize().asUint8List(),
+    statusCode: wire.statusCode,
+    responseBodyLength: wire.responseBodyLength,
+    error: wire.error,
+  );
+}
+
 /// 调用插件图片函数，并解码 Rust reqwest 返回的 CBOR 结果信息。
 ///
 /// `source` 使用 Rust 侧回传的本次调用插件 id，不读取插件返回值里的 source。
@@ -55,9 +79,7 @@ Future<QjsFetchImageHttpResult> executeQjsFetchImageResult({
   // 避免阻塞 UI isolate，也避免 Release 模式下 compute/Isolate.run 逐图 spawn 新 isolate
   // 和深拷贝大图字节造成的帧抖动与 GC 压力。
   final transferable = TransferableTypedData.fromList(<TypedData>[bytes]);
-  final wire = await runInWorker(
-    () => _decodeQjsFetchImageWire(transferable, source),
-  );
+  final wire = await _decodeQjsFetchImageInWorker(transferable, source);
   return QjsFetchImageHttpResult(
     source: source,
     bytes: wire.bytes.materialize().asUint8List(),
