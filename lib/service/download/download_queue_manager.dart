@@ -2,6 +2,8 @@ import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
 import 'package:zephyr/config/global/global_setting.dart';
+import 'package:zephyr/database/repositories/download_task_repository.dart'
+    as db_repo;
 import 'package:zephyr/main.dart';
 import 'package:zephyr/network/http/plugin/qjs_download_runtime.dart';
 import 'package:zephyr/object_box/model.dart';
@@ -117,27 +119,159 @@ class DownloadQueueManager {
     required String comicId,
     required String chapterKey,
   }) async {
-    final taskKey = buildDownloadChapterTaskKey(from, comicId, chapterKey);
-    final dbTask = await _taskRepository.findByTaskKey(
-      taskKey,
-      incompleteOnly: true,
+    await cancelChapterTasks(
+      from: from,
+      comicId: comicId,
+      chapterKeys: <String>[chapterKey],
     );
-    if (dbTask == null) return;
+  }
 
-    if (dbTask.isDownloading) {
-      logger.i('收到章节取消请求(下载中)，正在取消任务: ${dbTask.comicName}');
-      await _cancelTask(dbTask);
-      return;
+  /// 批量取消同一本漫画下的多个章节下载任务。
+  Future<int> cancelChapterTasks({
+    required String from,
+    required String comicId,
+    required Iterable<String> chapterKeys,
+  }) async {
+    final normalizedFrom = from.trim();
+    final normalizedComicId = comicId.trim();
+    final wantedTaskKeys = <String>{
+      for (final key in chapterKeys)
+        if (key.trim().isNotEmpty)
+          buildDownloadChapterTaskKey(normalizedFrom, normalizedComicId, key),
+    };
+    if (wantedTaskKeys.isEmpty) return 0;
+
+    final tasks = await database.downloadTasks.listByComicId(normalizedComicId);
+    final matched = <DownloadTask>[
+      for (final task in tasks)
+        if (!task.isCompleted &&
+            wantedTaskKeys.contains(downloadTaskKeyOf(task)))
+          task,
+    ];
+    return _cancelTaskEntities(matched);
+  }
+
+  /// 取消指定漫画的全部未完成下载任务（包含下载中、排队中与失败任务）。
+  Future<int> cancelComicTasks({
+    required String from,
+    required String comicId,
+  }) async {
+    final normalizedFrom = from.trim();
+    final normalizedComicId = comicId.trim();
+    if (normalizedFrom.isEmpty || normalizedComicId.isEmpty) return 0;
+
+    final tasks = await _taskRepository.findIncompleteByComic(
+      from: normalizedFrom,
+      comicId: normalizedComicId,
+    );
+    return _cancelTaskEntities(tasks);
+  }
+
+  /// 按任务 ID 批量取消多个未完成下载任务。
+  Future<int> cancelTasksByIds(Iterable<int> taskIds) async {
+    final wantedIds = <int>{
+      for (final id in taskIds)
+        if (id > 0) id,
+    };
+    if (wantedIds.isEmpty) return 0;
+
+    final incomplete = await database.downloadTasks.listIncomplete();
+    final matched = <DownloadTask>[
+      for (final task in incomplete)
+        if (wantedIds.contains(task.id)) task,
+    ];
+    return _cancelTaskEntities(matched);
+  }
+
+  /// 取消队列中全部未完成下载任务。
+  Future<int> cancelAllTasks() async {
+    final incomplete = await database.downloadTasks.listIncomplete();
+    return _cancelTaskEntities(incomplete);
+  }
+
+  /// 批量取消核心实现：
+  /// 1. 先单事务批量删除所有非下载中任务（排队/失败），防止先取消当前下载中任务后
+  ///    `finally` 中的 `_processQueue()` 立刻自动拉起刚准备取消的下一章；
+  /// 2. 合并按漫画目录清理曾落盘的散图与 `.part` 临时文件（单次扫描，绝不逐章全盘扫描）；
+  /// 3. 最后对正在下载中的任务发取消信号，由 worker 清理该章散图后结束。
+  Future<int> _cancelTaskEntities(List<DownloadTask> targets) async {
+    if (targets.isEmpty) return 0;
+
+    final queuedOrFailed = <DownloadTask>[];
+    final downloading = <DownloadTask>[];
+    final seenIds = <int>{};
+    for (final task in targets) {
+      if (task.isCompleted || !seenIds.add(task.id)) continue;
+      if (task.isDownloading) {
+        downloading.add(task);
+      } else {
+        queuedOrFailed.add(task);
+      }
     }
 
-    logger.i('收到章节取消请求(排队中)，直接摘除任务: ${dbTask.comicName}');
-    await database.downloadTasks.removeById(dbTask.id);
-    await _deleteTaskChapterFiles(dbTask);
-    try {
-      await cleanupDownloadTaskTemporaryFiles(taskKey);
-    } catch (e, s) {
-      logger.w('清理排队任务临时文件失败: taskKey=$taskKey', error: e, stackTrace: s);
+    if (queuedOrFailed.isNotEmpty) {
+      logger.i('批量取消排队/失败任务: count=${queuedOrFailed.length}');
+      final idsToRemove = <int>[];
+      final tempKeysByComic = <({String from, String comicId}), Set<String>>{};
+      final fallbackTempKeys = <String>{};
+
+      for (final task in queuedOrFailed) {
+        final taskKey = downloadTaskKeyOf(task);
+        await _taskRepository.flushTaskWrites(taskKey);
+        idsToRemove.add(task.id);
+
+        final payload = _taskRepository.readPayload(task);
+        // 只有曾经启动过下载（attempt > 0）或已记下散图的任务才可能留有临时文件。
+        if (payload != null &&
+            (payload.attempt > 0 || payload.imagePaths.isNotEmpty)) {
+          final from = payload.from.trim();
+          final comicId = payload.comicId.trim();
+          if (from.isNotEmpty && comicId.isNotEmpty) {
+            tempKeysByComic
+                .putIfAbsent((from: from, comicId: comicId), () => <String>{})
+                .add(taskKey);
+          } else {
+            fallbackTempKeys.add(taskKey);
+          }
+        }
+      }
+
+      await database.downloadTasks.removeByIds(idsToRemove);
+
+      for (final task in queuedOrFailed) {
+        await _deleteTaskChapterFiles(task);
+      }
+
+      for (final entry in tempKeysByComic.entries) {
+        try {
+          await cleanupDownloadTasksTemporaryFiles(
+            entry.value,
+            from: entry.key.from,
+            comicId: entry.key.comicId,
+          );
+        } catch (e, s) {
+          logger.w(
+            '清理批量取消任务临时文件失败: ${entry.key.from}:${entry.key.comicId}',
+            error: e,
+            stackTrace: s,
+          );
+        }
+      }
+      if (fallbackTempKeys.isNotEmpty) {
+        try {
+          await cleanupDownloadTasksTemporaryFiles(fallbackTempKeys);
+        } catch (e, s) {
+          logger.w('清理批量取消任务临时文件失败', error: e, stackTrace: s);
+        }
+      }
     }
+
+    for (final task in downloading) {
+      logger.i('批量取消正在下载任务: ${task.comicName}');
+      await _cancelTask(task);
+    }
+
+    return queuedOrFailed.length + downloading.length;
   }
 
   /// 删除任务 payload 里已记录的章节散图（取消排队任务时用）。
@@ -504,10 +638,59 @@ class DownloadQueueManager {
     logger.d('addTask: 已添加任务 id=$id, taskKey=${task.taskKey}');
   }
 
-  /// 批量添加单章节任务（多选下载）。逐个走 [addTask] 的判重逻辑。
+  /// 批量添加单章节任务（多选下载）。
+  ///
+  /// 单次查库去重 + `putMany` 单事务批量落库，将入队复杂度从 O(N²) 降为 O(N)，
+  /// 避免批量加入数百章时连续触发数百次 `db.changes` 与全表重查风暴。
   Future<void> addTasks(List<DownloadTaskJson> tasks) async {
+    if (tasks.isEmpty) return;
+    if (tasks.length == 1) {
+      await addTask(tasks.first);
+      return;
+    }
+
+    final existingIncomplete = await _taskRepository.getAll(
+      incompleteOnly: true,
+    );
+    final existingByKey = <String, DownloadTask>{};
+    for (final existing in existingIncomplete) {
+      existingByKey[downloadTaskKeyOf(existing)] = existing;
+    }
+
+    final seenInputKeys = <String>{};
+    final toRetryIds = <int>[];
+    final toInsert = <DownloadTask>[];
+
     for (final task in tasks) {
-      await addTask(task);
+      final key = task.taskKey;
+      if (!seenInputKeys.add(key)) continue;
+
+      final existing = existingByKey[key];
+      if (existing != null) {
+        final payload = _taskRepository.readPayload(existing);
+        if (payload?.stateCode == 'failed') {
+          toRetryIds.add(existing.id);
+        }
+        continue;
+      }
+
+      toInsert.add(
+        DownloadTask()
+          ..comicId = task.comicId
+          ..comicName = task.comicName
+          ..isCompleted = false
+          ..isDownloading = false
+          ..status = t.download.statusWaiting
+          ..taskInfo = task,
+      );
+    }
+
+    if (toInsert.isNotEmpty) {
+      await database.downloadTasks.putMany(toInsert);
+      logger.d('addTasks: 单事务批量添加 ${toInsert.length} 个下载任务');
+    }
+    for (final taskId in toRetryIds) {
+      await retryTask(taskId);
     }
   }
 
@@ -573,25 +756,59 @@ class DownloadQueueManager {
       });
     }
 
-    _watchSubscription = database.downloadTasks.watchIncomplete().listen((
-      tasks,
-    ) {
-      final pendingTasks = tasks.where((task) => !task.isDownloading).toList();
-      if (pendingTasks.isNotEmpty && !_isProcessing) {
-        final hasNewTaskDuringStartupDelay =
-            _startupResumeWaiting &&
-            pendingTasks.any(
+    // 只监听表级变更通知，不通过 watchIncomplete() 在每次进度写库时全表解码：
+    // 队列正在执行任务（_isProcessing == true）时直接跳过，彻底消除数百章排队时的
+    // 主线程全表双重 jsonDecode 风暴。
+    var checkingQueue = false;
+    var checkPending = false;
+
+    Future<void> handleTaskTableChanged() async {
+      if (_isProcessing) return;
+      if (checkingQueue) {
+        checkPending = true;
+        return;
+      }
+      checkingQueue = true;
+      try {
+        while (true) {
+          checkPending = false;
+          if (_isProcessing) break;
+
+          if (!_startupResumeWaiting) {
+            final incompleteCount = await database.downloadTasks
+                .countIncomplete();
+            if (incompleteCount > 0 && !_isProcessing) {
+              unawaited(_processQueue());
+            }
+          } else {
+            final tasks = await database.downloadTasks.listIncomplete();
+            final pendingTasks = tasks
+                .where((task) => !task.isDownloading)
+                .toList();
+            final hasNewTaskDuringStartupDelay = pendingTasks.any(
               (task) => !_startupResumeTaskIds.contains(task.id),
             );
-        if (!_startupResumeWaiting || hasNewTaskDuringStartupDelay) {
-          unawaited(
-            _processQueue(
-              bypassStartupResumeDelay: hasNewTaskDuringStartupDelay,
-            ),
-          );
+            if (hasNewTaskDuringStartupDelay && !_isProcessing) {
+              unawaited(_processQueue(bypassStartupResumeDelay: true));
+            }
+          }
+
+          if (!checkPending) break;
         }
+      } finally {
+        checkingQueue = false;
       }
-    });
+    }
+
+    _watchSubscription = database.changes
+        .where(
+          (tables) => tables.contains(db_repo.DownloadTaskRepository.table),
+        )
+        .listen((_) => unawaited(handleTaskTableChanged()));
+
+    if (!_startupResumeWaiting && startupTasks.isNotEmpty && !_isProcessing) {
+      unawaited(_processQueue());
+    }
   }
 
   void stopWatchingTasks() {
@@ -646,11 +863,18 @@ class DownloadQueueManager {
     final resolvedTaskKey = cancelledTask == null
         ? taskKey
         : downloadTaskKeyOf(cancelledTask);
+    final payload = cancelledTask == null
+        ? null
+        : _taskRepository.readPayload(cancelledTask);
     if (cancelledTask != null) {
       await database.downloadTasks.removeById(cancelledTask.id);
     }
     try {
-      await cleanupDownloadTaskTemporaryFiles(resolvedTaskKey);
+      await cleanupDownloadTaskTemporaryFiles(
+        resolvedTaskKey,
+        from: payload?.from,
+        comicId: payload?.comicId,
+      );
       logger.i('已清理取消任务的临时文件: $resolvedTaskKey');
     } catch (e, s) {
       logger.w(

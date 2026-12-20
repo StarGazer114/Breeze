@@ -1,3 +1,4 @@
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:cbor/simple.dart' as cbor;
@@ -6,12 +7,27 @@ import 'package:zephyr/network/http/plugin/qjs_fetch_image_result.dart';
 import 'package:zephyr/src/rust/api/qjs.dart';
 import 'package:zephyr/util/async/worker_pool.dart';
 
-typedef _QjsImageDecodeTask = ({Uint8List encoded, String source});
+typedef _DecodedQjsFetchImageWire = ({
+  TransferableTypedData bytes,
+  int? statusCode,
+  int? responseBodyLength,
+  String? error,
+});
 
-QjsFetchImageHttpResult _decodeQjsFetchImageResult(_QjsImageDecodeTask task) {
-  return QjsFetchImageHttpResult.fromCbor(
-    cbor.cbor.decode(task.encoded),
-    source: task.source,
+_DecodedQjsFetchImageWire _decodeQjsFetchImageWire(
+  TransferableTypedData encoded,
+  String source,
+) {
+  final raw = encoded.materialize().asUint8List();
+  final decoded = QjsFetchImageHttpResult.fromCbor(
+    cbor.cbor.decode(raw),
+    source: source,
+  );
+  return (
+    bytes: TransferableTypedData.fromList(<TypedData>[decoded.bytes]),
+    statusCode: decoded.statusCode,
+    responseBodyLength: decoded.responseBodyLength,
+    error: decoded.error,
   );
 }
 
@@ -35,9 +51,18 @@ Future<QjsFetchImageHttpResult> executeQjsFetchImageResult({
   );
   final bytes = result.bytes;
   final source = result.source;
-  // 大图 CBOR 解码会阻塞 UI isolate（Sentry ANR: _readBytes），放到后台 isolate。
-  return runInIsolate(_decodeQjsFetchImageResult, (
-    encoded: bytes,
+  // 大图 CBOR 解码放到常驻 worker 池并用 TransferableTypedData 双向零拷贝传输：
+  // 避免阻塞 UI isolate，也避免 Release 模式下 compute/Isolate.run 逐图 spawn 新 isolate
+  // 和深拷贝大图字节造成的帧抖动与 GC 压力。
+  final transferable = TransferableTypedData.fromList(<TypedData>[bytes]);
+  final wire = await runInWorker(
+    () => _decodeQjsFetchImageWire(transferable, source),
+  );
+  return QjsFetchImageHttpResult(
     source: source,
-  ));
+    bytes: wire.bytes.materialize().asUint8List(),
+    statusCode: wire.statusCode,
+    responseBodyLength: wire.responseBodyLength,
+    error: wire.error,
+  );
 }

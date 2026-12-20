@@ -116,7 +116,10 @@ class _ComicInfo extends ConsumerStatefulWidget {
 }
 
 class _ComicInfoState extends ConsumerState<_ComicInfo>
-    with AutomaticKeepAliveClientMixin, SingleTickerProviderStateMixin {
+    with
+        AutomaticKeepAliveClientMixin,
+        SingleTickerProviderStateMixin,
+        AutoRouteAwareStateMixin<_ComicInfo> {
   ComicEntryType get type => widget.type;
 
   @override
@@ -200,6 +203,29 @@ class _ComicInfoState extends ConsumerState<_ComicInfo>
     if (_scrolledPastHero.value != past) {
       _scrolledPastHero.value = past;
     }
+  }
+
+  @override
+  void didChangeDependencies() {
+    try {
+      super.didChangeDependencies();
+    } on FlutterError catch (e) {
+      if (!e.message.contains('RouterScope')) {
+        rethrow;
+      }
+    }
+  }
+
+  @override
+  void didPushNext() {
+    // 跳转到阅读器或其他子页面时暂停详情页的下载表监听，
+    // 避免后台下载期间压在路由栈底的详情页持续查库与重建。
+    _dlController.pause();
+  }
+
+  @override
+  void didPopNext() {
+    _dlController.resume();
   }
 
   @override
@@ -1857,6 +1883,7 @@ class _SelectionActionBar extends StatelessWidget {
         .where((c) => controller.selectedIds.contains(c.id))
         .toList();
     final downloadable = controller.downloadableOf(selected);
+    final cancellable = controller.cancellableOf(selected);
     final deletable = controller.downloadedOf(selected);
     final allSelected =
         chapters.isNotEmpty && selected.length >= chapters.length;
@@ -1917,6 +1944,16 @@ class _SelectionActionBar extends StatelessWidget {
                               );
                             },
                     ),
+                    if (cancellable.isNotEmpty)
+                      CalmButton(
+                        label: t.download.cancelDownload,
+                        icon: Icons.cancel_outlined,
+                        variant: CalmButtonVariant.danger,
+                        size: CalmButtonSize.xs,
+                        onPressed: () async {
+                          await controller.cancelChapters(context, selected);
+                        },
+                      ),
                     CalmButton(
                       label: t.common.delete,
                       icon: Icons.delete_outline_rounded,
